@@ -1,33 +1,60 @@
-from fastapi import FastAPI, WebSocket
-import json
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+import os
+import requests
 
 app = FastAPI()
 
-# This is a mock rule checker for your world
-CURRENT_REALM_METADATA = {"tag": "#Medieval", "tonal_rigidity": "Strict"}
+# Select your free provider configuration
+# Example using Groq (OpenAI-compatible endpoint)
+API_URL = "https://api.groq.com/openai/v1/chat/completions"
+API_KEY = os.getenv("GROQ_API_KEY", "")
+MODEL_NAME = "llama-3.3-70b-versatile"
 
-@app.websocket("/world-director")
-async def world_director_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    while True:
-        data = await websocket.receive_text()
-        request_data = json.loads(data)
-        user_prompt = request_data.get("prompt", "")
-        
-        # Lore Enforcement Check: If someone asks for a laser in a medieval world, swap it
-        resolved_asset = user_prompt
-        if "#Medieval" in CURRENT_REALM_METADATA["tag"] and "laser" in user_prompt.lower():
-            resolved_asset = "experimental steam-driven medieval crossbow"
-            guardrail_notice = "Lore Conflict Resolved: Substituted with tonal equivalent."
-        else:
-            guardrail_notice = "Passed validation."
+class PromptRequest(BaseModel):
+    prompt: str
 
-        # Send instructions back to Unreal Engine
-        response_payload = {
-            "action": "spawn_asset",
-            "asset_name": resolved_asset,
-            "transform": {"x": 300.0, "y": 0.0, "z": 0.0},
-            "status": guardrail_notice
+def query_llm_agent(system_prompt: str, user_prompt: str) -> str:
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": MODEL_NAME,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        "temperature": 0.3
+    }
+    response = requests.post(API_URL, json=payload, headers=headers)
+    if response.status_code != 200:
+        raise Exception(f"API Error: {response.text}")
+    return response.json()["choices"][0]["message"]["content"]
+
+@app.post("/director")
+async def world_director_pipeline(request: PromptRequest):
+    try:
+        # Micro-Agent 1: Intent Interpreter
+        intent_sys = "You are the PhainoVR Intent Interpreter. Extract the biome, lighting, and core objects from the user prompt into structured tags."
+        intent_res = query_llm_agent(intent_sys, request.prompt)
+
+        # Micro-Agent 2: Lore Validator
+        lore_sys = "You are the PhainoVR Lore Validator. Ensure the request matches atmospheric rules. Output validation status."
+        lore_res = query_llm_agent(lore_sys, f"Validate this intent: {intent_res}")
+
+        # Micro-Agent 3: Layout Orchestrator
+        layout_sys = "You are the PhainoVR Layout Orchestrator. Map the validated world description into PCG layer instructions (Layer 1 meshes, Layer 2 parameters)."
+        layout_res = query_llm_agent(layout_sys, f"Generate PCG stack for: {lore_res}")
+
+        return {
+            "status": "success",
+            "user_prompt": request.prompt,
+            "agent_sequence": {
+                "intent": intent_res,
+                "lore": lore_res,
+                "pcg_instructions": layout_res
+            }
         }
-        
-        await websocket.send_text(json.dumps(response_payload))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
